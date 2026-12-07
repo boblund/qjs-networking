@@ -308,8 +308,14 @@ static JSValue js_dc_ctor(JSContext *ctx, JSValueConst new_target,
 		if (label_str) JS_FreeCString(ctx, label_str);  // only free if we allocated it
 
     // Build the JS object
-    JSValue obj = JS_NewObjectClass(ctx, dc_class_id);
-    JS_SetOpaque(obj, dctx);
+		// replace: JSValue obj = JS_NewObjectClass(ctx, dc_class_id);
+		JSValue proto = JS_GetPropertyStr(ctx, new_target, "prototype");
+		if (JS_IsException(proto)) { /* cleanup dctx, see below */ return JS_EXCEPTION; }
+		JSValue obj = JS_NewObjectProtoClass(ctx, proto, dc_class_id);
+		JS_FreeValue(ctx, proto);
+		if (JS_IsException(obj)) { /* cleanup dctx */ return obj; }
+
+		JS_SetOpaque(obj, dctx);
 
     if( dctx->read_fd != -1 ){
 			JS_DefinePropertyValueStr(ctx, obj, "fd",
