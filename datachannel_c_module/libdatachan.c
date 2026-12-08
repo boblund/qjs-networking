@@ -18,6 +18,7 @@
 #include <signal.h>
 #include <unistd.h>
 #include <errno.h>
+#include <stdatomic.h>
 #include <arpa/inet.h>   // htonl
 #include "quickjs.h"
 #include "rtc/rtc.h"     // libdatachannel C API
@@ -31,6 +32,8 @@
 #else
 #define JS_INIT_MODULE js_init_module_dc
 #endif
+
+#define DC_BUFFERED_LOW_THRESHOLD 16384
 
 // ---------------------------------------------------------------------------
 // Wire protocol
@@ -67,10 +70,11 @@ static bool write_all(int fd, const void *buf, size_t len) {
 
 typedef struct {
     int  pc;           // libdatachannel peer-connection handle
-    int  dc;           // first/default DataChannel handle (-1 until open)
+    atomic_int  dc;           // first/default DataChannel handle (-1 until open)
     int  write_fd;     // libdatachannel callbacks --> JS
     int  read_fd;      // JS reads events from here (exposed as .fd)
     bool initiator;
+		bool started;
 		bool sdp_sent;
 		bool dispatch;
 		JSContext     *jsctx;	// this and following new for qjswebview
@@ -216,10 +220,12 @@ static void cb_dc_incoming(int pc, int dc, void *user_ptr) {
     dc_ctx_t *ctx = user_ptr;
     (void)pc;
     ctx->dc = dc;   // track the first incoming channel
-    rtcSetOpenCallback(dc,    cb_dc_open);
-    rtcSetClosedCallback(dc,  cb_dc_close);
+		rtcSetUserPointer(dc, ctx); // per-channel callbacks get the channel's pointer
+    rtcSetOpenCallback(dc, cb_dc_open);
+    rtcSetClosedCallback(dc, cb_dc_close);
     rtcSetMessageCallback(dc, cb_dc_message);
 		rtcSetBufferedAmountLowCallback(dc, cb_dc_buffered_low);
+		rtcSetBufferedAmountLowThreshold(dc, DC_BUFFERED_LOW_THRESHOLD);
 }
 
 // ---------------------------------------------------------------------------
@@ -233,47 +239,78 @@ static JSClassID dc_class_id;
 // ---------------------------------------------------------------------------
 
 static JSValue js_dc_ctor(JSContext *ctx, JSValueConst new_target,
-                           int argc, JSValueConst *argv) {
+                          int argc, JSValueConst *argv) {
     rtcInitLogger(RTC_LOG_FATAL, NULL);
-
     if (argc < 1) return JS_ThrowTypeError(ctx, "options object required");
-		JSValue js_dispatch	   = JS_GetPropertyStr(ctx, argv[0], "dispatch");
-    JSValue js_stun_host  = JS_GetPropertyStr(ctx, argv[0], "stun_host");
-    JSValue js_stun_port  = JS_GetPropertyStr(ctx, argv[0], "stun_port");
-    JSValue js_initiator  = JS_GetPropertyStr(ctx, argv[0], "initiator");
-    JSValue js_label      = JS_GetPropertyStr(ctx, argv[0], "label");
 
-		dc_ctx_t *dctx = js_mallocz(ctx, sizeof(dc_ctx_t));
-		dctx->dispatch = JS_ToBool( ctx, js_dispatch );
-		const char *stun_host = JS_ToCString(ctx, js_stun_host);
+    /* 1. Allocate and set every field to a safe "nothing owned" value */
+    dc_ctx_t *dctx = js_mallocz(ctx, sizeof(dc_ctx_t));
+    if (!dctx) return JS_EXCEPTION;
+    dctx->pc = -1;
+    dctx->dc = -1;
+    dctx->read_fd = -1;
+    dctx->write_fd = -1;
+    dctx->on_event = JS_UNDEFINED;
+    dctx->jsctx = ctx;
+		dctx->started = false;
+    pthread_mutex_init(&dctx->on_event_lock, NULL);
+
+    /* 2. Create the JS object, honoring new_target for subclassing */
+    JSValue proto = JS_GetPropertyStr(ctx, new_target, "prototype");
+    if (JS_IsException(proto)) {
+        pthread_mutex_destroy(&dctx->on_event_lock);
+        js_free(ctx, dctx);
+        return JS_EXCEPTION;
+    }
+    JSValue obj = JS_NewObjectProtoClass(ctx, proto, dc_class_id);
+    JS_FreeValue(ctx, proto);
+    if (JS_IsException(obj)) {
+        pthread_mutex_destroy(&dctx->on_event_lock);
+        js_free(ctx, dctx);
+        return obj;
+    }
+    JS_SetOpaque(obj, dctx);   /* from here on, the finalizer owns dctx */
+
+    /* 3. Read options. On any failure: JS_FreeValue(ctx, obj); return exception */
+    JSValue js_dispatch  = JS_GetPropertyStr(ctx, argv[0], "dispatch");
+    JSValue js_stun_host = JS_GetPropertyStr(ctx, argv[0], "stun_host");
+    JSValue js_stun_port = JS_GetPropertyStr(ctx, argv[0], "stun_port");
+    JSValue js_initiator = JS_GetPropertyStr(ctx, argv[0], "initiator");
+    JSValue js_label     = JS_GetPropertyStr(ctx, argv[0], "label");
+
+    dctx->dispatch  = JS_ToBool(ctx, js_dispatch);
+    dctx->initiator = JS_ToBool(ctx, js_initiator);
     uint32_t stun_port = 19302;
-    JS_ToUint32(ctx, &stun_port, js_stun_port);
-    dctx->initiator = !JS_IsUndefined(js_initiator) && JS_ToBool(ctx, js_initiator);
-		const char *label_str = JS_IsUndefined(js_label) ? NULL : JS_ToCString(ctx, js_label);
-		const char *label = label_str ? label_str : "data";
+    if (!JS_IsUndefined(js_stun_port)) JS_ToUint32(ctx, &stun_port, js_stun_port);
+    const char *stun_host = JS_ToCString(ctx, js_stun_host);
+    const char *label_str = JS_IsUndefined(js_label) ? NULL : JS_ToCString(ctx, js_label);
 
-		JS_FreeValue(ctx, js_dispatch);
+    JS_FreeValue(ctx, js_dispatch);
     JS_FreeValue(ctx, js_stun_host);
     JS_FreeValue(ctx, js_stun_port);
     JS_FreeValue(ctx, js_initiator);
     JS_FreeValue(ctx, js_label);
 
-		if( !dctx->dispatch ){
-			// Pipe: libdatachannel threads write, QuickJS event loop reads
-			int fds[2];
-			if (pipe(fds) != 0) return JS_ThrowInternalError(ctx, "pipe() failed");
-			dctx->read_fd  = fds[0];
-			dctx->write_fd = fds[1];
-		} else {
-			dctx->read_fd  = -1;
-			dctx->write_fd = -1;
-		}
+    if (!stun_host) {
+        if (label_str) JS_FreeCString(ctx, label_str);
+        JS_FreeValue(ctx, obj);
+        return JS_EXCEPTION;          /* ToCString already threw */
+    }
 
-    dctx->dc       = -1;
-		dctx->on_event = JS_UNDEFINED;
-    pthread_mutex_init(&dctx->on_event_lock, NULL);
+    /* 4. Pipe */
+    if (!dctx->dispatch) {
+        int fds[2];
+        if (pipe(fds) != 0) {
+            JS_FreeCString(ctx, stun_host);
+            if (label_str) JS_FreeCString(ctx, label_str);
+            JS_FreeValue(ctx, obj);   /* finalizer frees dctx */
+            return JS_ThrowInternalError(ctx, "pipe() failed");
+        }
+        dctx->read_fd  = fds[0];
+        dctx->write_fd = fds[1];
+    }
 
-    // Build STUN URL  e.g. "stun:stun.l.google.com:19302"
+    /* 5. Peer connection */
     char stun_url[256];
     snprintf(stun_url, sizeof(stun_url), "stun:%s:%u", stun_host, stun_port);
     JS_FreeCString(ctx, stun_host);
@@ -281,46 +318,37 @@ static JSValue js_dc_ctor(JSContext *ctx, JSValueConst new_target,
     const char *ice_servers[] = { stun_url };
     rtcConfiguration config;
     memset(&config, 0, sizeof(config));
-    config.iceServers     = ice_servers;
+    config.iceServers = ice_servers;
     config.iceServersCount = 1;
 
     dctx->pc = rtcCreatePeerConnection(&config);
+    if (dctx->pc < 0) {
+        if (label_str) JS_FreeCString(ctx, label_str);
+        JS_FreeValue(ctx, obj);
+        return JS_ThrowInternalError(ctx, "rtcCreatePeerConnection failed");
+    }
 
     rtcSetUserPointer(dctx->pc, dctx);
-    //rtcSetLocalDescriptionCallback(dctx->pc, cb_local_description);
-		rtcSetGatheringStateChangeCallback(dctx->pc, cb_gathering_state);
+    rtcSetGatheringStateChangeCallback(dctx->pc, cb_gathering_state);
     rtcSetStateChangeCallback(dctx->pc, cb_state_change);
-    rtcSetDataChannelCallback(dctx->pc, cb_dc_incoming);  // answerer path
-		rtcSetBufferedAmountLowThreshold(dctx->dc, 16384);  // 16KB = 4 chunks
+    rtcSetDataChannelCallback(dctx->pc, cb_dc_incoming);
 
     if (dctx->initiator) {
-        // Offerer: create a DataChannel — this triggers SDP generation
-        dctx->dc = rtcCreateDataChannel(dctx->pc, label);
+        dctx->dc = rtcCreateDataChannel(dctx->pc, label_str ? label_str : "data");
+        rtcSetUserPointer(dctx->dc, dctx);   /* see note below */
         rtcSetOpenCallback(dctx->dc,    cb_dc_open);
         rtcSetClosedCallback(dctx->dc,  cb_dc_close);
         rtcSetMessageCallback(dctx->dc, cb_dc_message);
-				rtcSetBufferedAmountLowCallback(dctx->dc, cb_dc_buffered_low);
-        // Kick off ICE gathering
-        rtcSetLocalDescription(dctx->pc, "offer");
+        rtcSetBufferedAmountLowCallback(dctx->dc, cb_dc_buffered_low);
+        rtcSetBufferedAmountLowThreshold(dctx->dc, DC_BUFFERED_LOW_THRESHOLD );  /* now dc is valid */
+        //rtcSetLocalDescription(dctx->pc, "offer");
     }
+    if (label_str) JS_FreeCString(ctx, label_str);
 
-    //JS_FreeCString(ctx, label);
-		if (label_str) JS_FreeCString(ctx, label_str);  // only free if we allocated it
-
-    // Build the JS object
-		// replace: JSValue obj = JS_NewObjectClass(ctx, dc_class_id);
-		JSValue proto = JS_GetPropertyStr(ctx, new_target, "prototype");
-		if (JS_IsException(proto)) { /* cleanup dctx, see below */ return JS_EXCEPTION; }
-		JSValue obj = JS_NewObjectProtoClass(ctx, proto, dc_class_id);
-		JS_FreeValue(ctx, proto);
-		if (JS_IsException(obj)) { /* cleanup dctx */ return obj; }
-
-		JS_SetOpaque(obj, dctx);
-
-    if( dctx->read_fd != -1 ){
-			JS_DefinePropertyValueStr(ctx, obj, "fd",
-					JS_NewInt32(ctx, dctx->read_fd), JS_PROP_ENUMERABLE);
-		}
+    /* 6. Properties */
+    if (dctx->read_fd != -1)
+        JS_DefinePropertyValueStr(ctx, obj, "fd",
+            JS_NewInt32(ctx, dctx->read_fd), JS_PROP_ENUMERABLE);
     JS_DefinePropertyValueStr(ctx, obj, "initiator",
         JS_NewBool(ctx, dctx->initiator), JS_PROP_ENUMERABLE);
 
@@ -361,7 +389,10 @@ static JSValue js_dc_set_remote_description(JSContext *ctx, JSValueConst this_va
 static JSValue js_dc_send(JSContext *ctx, JSValueConst this_val,
                            int argc, JSValueConst *argv) {
     dc_ctx_t *dctx = JS_GetOpaque(this_val, dc_class_id);
-    if (!dctx || dctx->dc < 0) return JS_EXCEPTION;
+    if (!dctx || dctx->dc < 0){
+			JS_ThrowInternalError(ctx, "channel not open");
+			return JS_EXCEPTION;
+		}
 
     size_t len;
     uint8_t *data = JS_GetArrayBuffer(ctx, &len, argv[0]);
@@ -375,7 +406,10 @@ static JSValue js_dc_send(JSContext *ctx, JSValueConst this_val,
 static JSValue js_dc_send_text(JSContext *ctx, JSValueConst this_val,
                                 int argc, JSValueConst *argv) {
     dc_ctx_t *dctx = JS_GetOpaque(this_val, dc_class_id);
-    if (!dctx || dctx->dc < 0) return JS_EXCEPTION;
+    if (!dctx || dctx->dc < 0){
+			JS_ThrowInternalError(ctx, "channel not open");
+			return JS_EXCEPTION;
+		}
 
     const char *text = JS_ToCString(ctx, argv[0]);
 		// Negative size = text in libdatachannel's C API
@@ -426,26 +460,40 @@ static JSValue js_dc_set_event_handler(JSContext *ctx, JSValueConst this_val, in
     return JS_UNDEFINED;
 }
 
+static JSValue js_start(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+	  dc_ctx_t *dctx = JS_GetOpaque(this_val, dc_class_id);
+		if (!dctx) return JS_EXCEPTION;
+		if (!dctx->started && dctx->initiator){
+			rtcSetLocalDescription(dctx->pc, "offer");
+			dctx->started = true;
+		}
+
+		return JS_UNDEFINED;
+}
+
 // ---------------------------------------------------------------------------
 // Class / module wiring
 // ---------------------------------------------------------------------------
 
+static void dc_teardown(JSRuntime *rt, dc_ctx_t *d) {
+    if (d->dc >= 0) rtcDeleteDataChannel(d->dc);
+    if (d->pc >= 0) rtcDeletePeerConnection(d->pc);   /* new guard */
+
+    pthread_mutex_lock(&d->on_event_lock);
+    if (!JS_IsUndefined(d->on_event)) JS_FreeValueRT(rt, d->on_event);
+    d->on_event = JS_UNDEFINED;
+    pthread_mutex_unlock(&d->on_event_lock);
+    pthread_mutex_destroy(&d->on_event_lock);
+
+    if (d->write_fd != -1) close(d->write_fd);
+    if (d->read_fd  != -1) close(d->read_fd);
+}
+
 static void dc_finalizer(JSRuntime *rt, JSValue val) {
-    dc_ctx_t *dctx = JS_GetOpaque(val, dc_class_id);
-    if (!dctx) return;
-		printf( "dc_finalizer\n" );
-
-		pthread_mutex_lock(&dctx->on_event_lock);
-		if (!JS_IsUndefined(dctx->on_event)) JS_FreeValueRT(rt, dctx->on_event);
-		dctx->on_event = JS_UNDEFINED;
-		pthread_mutex_unlock(&dctx->on_event_lock);
-		pthread_mutex_destroy(&dctx->on_event_lock);
-
-    if (dctx->dc >= 0) rtcDeleteDataChannel(dctx->dc);
-    rtcDeletePeerConnection(dctx->pc);
-    if( dctx->write_fd != -1 ) close(dctx->write_fd);
-    if( dctx->read_fd != -1 ) close(dctx->read_fd);
-    js_free_rt(rt, dctx);
+    dc_ctx_t *d = JS_GetOpaque(val, dc_class_id);
+    if (!d) return;
+    dc_teardown(rt, d);
+    js_free_rt(rt, d);
 }
 
 static void on_event_gc_mark(JSRuntime *rt, JSValueConst val, JS_MarkFunc *mark_func) {
@@ -467,7 +515,8 @@ static const JSCFunctionListEntry dc_proto_funcs[] = {
     JS_CFUNC_DEF("sendText",              1, js_dc_send_text),
     JS_CFUNC_DEF("close",                 0, js_dc_close),
 		JS_CFUNC_DEF("getBufferedAmount",			0, js_rtc_get_buffered_amount),
-		JS_CFUNC_DEF("setEventHandler",     1, js_dc_set_event_handler)
+		JS_CFUNC_DEF("setEventHandler",       1, js_dc_set_event_handler),
+		JS_CFUNC_DEF("start",									0, js_start)
 };
 
 static const JSCFunctionListEntry dc_static_funcs[] = {

@@ -201,6 +201,7 @@ function dcMsgHandler( qjspeer ) {
 		} );
 	} else {
 		qjspeer.agent.setEventHandler( handleEvent );   // (type, bytes) => ...
+		if( qjspeer.agent.initiator ) qjspeer.agent.start();
 	}
 
 
